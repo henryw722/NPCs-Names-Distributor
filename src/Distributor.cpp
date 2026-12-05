@@ -316,6 +316,60 @@ namespace NND
 				}
 				return commonScopes;
 			}
+
+			// Eldergleam fix (Dec 2026): retry names that were generated before SPID distributed Name Definition keywords.
+			//
+			// SPID distributes keywords to each actor when it loads, while NND can create an actor's data earlier
+			// (its Load3D hook runs before the original Load3D, and GetName creates data on demand since 2.6.3).
+			// When that happens no Name Definition matches, an empty name gets cached (and saved to the co-save),
+			// and it is never generated again unless regenerated manually.
+			//
+			// For non-unique actors whose name is still empty, we remember which base and how many keywords
+			// it had at the last attempt, and try again once either of them changes (e.g. SPID just added NNDNord).
+			// All access happens while Manager's lock is held for writing.
+			struct NameAttempt
+			{
+				RE::FormID    baseId = 0;
+				std::uint32_t keywordsCount = 0;
+			};
+
+			std::unordered_map<RE::FormID, NameAttempt> unnamedAttempts{};
+
+			bool ShouldRetryName(const NNDData& data, RE::Actor* actor) {
+				if (data.isUnique || data.name != empty) {
+					return false;
+				}
+
+				const auto npc = actor->GetActorBase();
+				if (!npc) {
+					return false;
+				}
+
+				const NameAttempt current{ npc->GetFormID(), npc->numKeywords };
+				const auto [it, isFirstAttempt] = unnamedAttempts.try_emplace(actor->formID, current);
+				if (isFirstAttempt) {
+					return true;  // First look at this actor during this session (e.g. its data came from a save).
+				}
+
+				if (it->second.baseId == current.baseId && it->second.keywordsCount == current.keywordsCount) {
+					return false;
+				}
+
+				it->second = current;
+				return true;
+			}
+
+			void RetryName(const Manager* manager, NNDData& data, RE::Actor* actor) {
+				// definitionsChanged = true only fills components that are still empty (name, title, obscuring name).
+				manager->UpdateData(data, actor, true, true);
+				if (data.name != empty) {
+					unnamedAttempts.erase(actor->formID);
+					logger::info("Generated name '{}' for [0x{:X}] ('{}') on retry after its keywords changed", data.name, actor->formID, actor->GetActorBase()->GetName());
+					NND::UpdateCrosshairs();
+				} else {
+					logger::debug("Retried name for [0x{:X}] ('{}'): still no matching Name Definitions", actor->formID, actor->GetActorBase()->GetName());
+				}
+			}
 		}
 
 		NameRef Manager::GetName(NameStyle style, RE::Actor* actor) {
@@ -330,6 +384,10 @@ namespace NND
 						data.isObscured = false;
 						NND::UpdateCrosshairs();
 						logger::debug("Revealing [0x{:X}] ('{}') who is now a minion", actor->formID, data.name != empty ? data.displayName : actor->GetActorBase()->GetName());
+					}
+
+					if (details::ShouldRetryName(data, actor)) {
+						details::RetryName(this, data, actor);
 					}
 
 					return data.GetName(style, actor);
@@ -367,6 +425,9 @@ namespace NND
 					auto& data = names.at(actor->formID);
 					logger::debug("An old actor touches the NND: [0x{:X}] ('{}'):", actor->formID, actor->GetActorBase()->GetName());
 					UpdateDataFlags(data, actor);
+					if (details::ShouldRetryName(data, actor)) {
+						details::RetryName(this, data, actor);
+					}
 					data.UpdateDisplayName(actor);
 					data.UpdateDefaultObscurityName(actor);
 					logger::debug("\tIsUnique: {}", data.isUnique);
@@ -420,6 +481,7 @@ namespace NND
 
 		void Manager::DeleteData(const RE::Actor* actor) {
 			WriteLocker lock(_lock);
+			details::unnamedAttempts.erase(actor->formID);
 			if (names.contains(actor->formID)) {
 				const NNDData data = names.at(actor->formID);
 				if (names.erase(actor->formID))
@@ -464,6 +526,7 @@ namespace NND
 
 		void Manager::DeleteName(RE::FormID formId) {
 			WriteLocker lock(_lock);
+			details::unnamedAttempts.erase(formId);
 			if (names.contains(formId)) {
 				const NNDData data = names.at(formId);
 				if (names.erase(formId))
@@ -529,6 +592,7 @@ namespace NND
 
 		void Manager::UpdateNames(const std::function<void(NamesMap&)> update) {
 			WriteLocker lock(_lock);
+			details::unnamedAttempts.clear();  // Names were reloaded or bulk-updated: check unnamed actors again.
 			update(names);
 		}
 
